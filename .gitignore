@@ -1,0 +1,14 @@
+target/
+dist/
+modules/*/target
+modules/*/dist
+modules/*/extractor/target
+*AUDIT*.md
+FIX_PLAN*.md
+*.log
+*.ipc
+*.flag
+*.session
+Xiaomi/
+official/
+components.lock.json
