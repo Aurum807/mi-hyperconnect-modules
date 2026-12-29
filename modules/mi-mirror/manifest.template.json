@@ -2,7 +2,7 @@
   "schema_version": 1,
   "id": "mi-mirror",
   "name": "妙享桌面模块 (Mi Mirror)",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "api_version": "mirror-ipc-v1",
   "min_host_version": "2.6.0",
   "max_host_version": "2.99.99",

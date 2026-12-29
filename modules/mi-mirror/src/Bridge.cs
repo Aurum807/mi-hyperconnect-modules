@@ -408,7 +408,7 @@ partial class Bridge
                         Log("host sent disconnected");
                         break;
                     }
-                    if (kind == "screen_update")
+                    if (kind == "screen_update" || kind == "screen_resize")
                     {
                         ulong usid = Convert.ToUInt64(msg["session_id"]);
                         uint uscid = Convert.ToUInt32(msg["screen_id"]);
@@ -577,6 +577,31 @@ partial class Bridge
 
     private static long inputCount;
 
+    // Type 5 without configuration is ON_CREATE. Only the bootstrap may send it.
+    private static byte[] ResizePayload(ScreenGeometry next, ref uint width, ref uint height)
+    {
+        if (next.SessionId != sid || next.ScreenId != sc ||
+            (width == next.RealWidth && height == next.RealHeight)) return null;
+        width = next.RealWidth;
+        height = next.RealHeight;
+        return Join(Num(1, sid), Num(2, sc), Num(3, 1),
+            Num(6, next.Width), Num(7, next.Height), Num(23, width), Num(24, height));
+    }
+
+    // Type 12 also carries non-terminal screen commands. Never forward arbitrary commands.
+    private static bool IsScreenClose(Fields msg)
+    {
+        if (msg.N(1) != 12) return false;
+        byte[] frame = msg.B(2);
+        if (frame.Length < 5 || frame.Length > 16384 || frame[0] != 12 ||
+            BitConverter.ToUInt32(frame, 1) != frame.Length - 5) return false;
+        var body = new byte[frame.Length - 5];
+        Buffer.BlockCopy(frame, 5, body, 0, body.Length);
+        var command = new Fields(body);
+        return (command.N(1) == 0 || command.N(1) == sid) && command.N(2) == sc &&
+            (command.N(3) == 0 || command.N(3) == 5);
+    }
+
     private static void HandleOfficialInput(Fields msg)
     {
         ulong kind = msg.N(1);
@@ -595,6 +620,53 @@ partial class Bridge
         Push(new { type = "official_input", session_id = sid, screen_id = sc, frame = frame });
         long c = Interlocked.Increment(ref inputCount);
         if (c == 1 || c % 500 == 0) Log("forwarded input count=" + c);
+    }
+
+    // A background MiPcContinuity process alone does not own the screen.
+    // Reserve the actual first pipe instance before starting our own client.
+    private static bool HasLocalScreenClient()
+    {
+        using (var current = Process.GetCurrentProcess())
+        {
+            var screens = Process.GetProcessesByName("MiScreenShare");
+            try
+            {
+                foreach (var screen in screens)
+                {
+                    try { if (screen.SessionId == current.SessionId && !screen.HasExited) return true; }
+                    catch (InvalidOperationException) { } // exited while enumerating
+                    catch (System.ComponentModel.Win32Exception) { return true; }
+                }
+                return false;
+            }
+            finally { foreach (var screen in screens) screen.Dispose(); }
+        }
+    }
+
+    private static bool ReserveScreenPipe(string name, Func<bool> occupied, int waitMs)
+    {
+        var timer = Stopwatch.StartNew();
+        int error = 0;
+        while (!hostClosed)
+        {
+            bool active = occupied();
+            if (!active)
+            {
+                pipeHandle = CreateNamedPipe(name, 0x80003, 15, 1, 65536, 65536, 0, IntPtr.Zero);
+                if (pipeHandle != new IntPtr(-1)) return true;
+                error = Marshal.GetLastWin32Error();
+                if (error != 5 && error != 231)
+                    throw new InvalidOperationException("screen pipe creation failed: " + error);
+            }
+            if (timer.ElapsedMilliseconds >= waitMs)
+            {
+                Log(active ? "screen client still active" : "screen pipe unavailable: " + error);
+                Push(new { type = "screen_busy", session_id = sid, screen_id = sc, client_active = active });
+                return false;
+            }
+            Thread.Sleep(125);
+        }
+        return false;
     }
 
     private static void Run(int port)
@@ -621,16 +693,11 @@ partial class Bridge
         // Now that handshake completed, keep reading HostEvents on a background thread (BUG-B1 fix).
         StartHostReader();
 
-        Check(Process.GetProcessesByName("MiScreenShare").Length == 0
-            && Process.GetProcessesByName("MiPcContinuity").Length == 0,
-            "official session busy");
-
         VerifyOfficialRuntime();
 
         // PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE = 0x80003
         // PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_NOWAIT? Keep 15 = MESSAGE|NOWAIT
-        pipeHandle = CreateNamedPipe(PipeName, 0x80003, 15, 1, 65536, 65536, 0, IntPtr.Zero);
-        Check(pipeHandle != new IntPtr(-1), "pipe busy");
+        if (!ReserveScreenPipe(PipeName, HasLocalScreenClient, 2500) || hostClosed) return;
 
         jobHandle = CreateJobObject(IntPtr.Zero, null);
         var lim = new byte[144];
@@ -673,14 +740,8 @@ partial class Bridge
                 ScreenGeometry upd;
                 while (screenUpdates.TryDequeue(out upd))
                 {
-                    var updScreen = Join(
-                        Num(1, upd.SessionId),
-                        Num(2, upd.ScreenId),
-                        Num(5, mediaPort),
-                        Num(6, upd.Width),
-                        Num(7, upd.Height),
-                        Num(23, upd.RealWidth),
-                        Num(24, upd.RealHeight));
+                    var updScreen = ResizePayload(upd, ref w, ref h);
+                    if (updScreen == null) continue;
                     Send(1023, Join(Num(1, 5), Blob(2, updScreen)));
                     Log("pushed screen geometry update " + upd.Width + "x" + upd.Height);
                 }
@@ -734,7 +795,13 @@ partial class Bridge
                 }
                 else if (started && cmd == 1023)
                 {
-                    HandleOfficialInput(new Fields(data));
+                    var input = new Fields(data);
+                    if (IsScreenClose(input))
+                    {
+                        Log("official screen closed");
+                        break;
+                    }
+                    HandleOfficialInput(input);
                 }
                 else if (started && cmd == 1037)
                 {

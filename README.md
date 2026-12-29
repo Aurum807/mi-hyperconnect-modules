@@ -8,7 +8,7 @@
 
 | 模块 ID | 名称 | 当前版本 | Release Tag | 接口版本 | 最低宿主版本 | 平台 |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| `mi-mirror` | 妙享桌面模块 | `1.0.0` | `mi-mirror-v1.0.0` | `mirror-ipc-v1` | `>= v2.6.0` | Windows x64 |
+| `mi-mirror` | 妙享桌面模块 | `1.0.1` | `mi-mirror-v1.0.1` | `mirror-ipc-v1` | `>= v2.6.0` | Windows x64 |
 
 ## 合规与本地提取说明
 

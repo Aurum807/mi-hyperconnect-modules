@@ -10,6 +10,36 @@ partial class Bridge
 {
     private static readonly ConcurrentQueue<int> navigation = new ConcurrentQueue<int>();
 
+    // Order matches the host settings: right, middle, side 1, side 2.
+    private static readonly int[] mouseMap = ParseMouseMap(Environment.GetEnvironmentVariable("MI_MIRROR_MOUSE"));
+    private static int[] ParseMouseMap(string value)
+    {
+        int[] map = { 1, 0, 2, 2 };
+        string[] parts = (value ?? "").Split(',');
+        if (parts.Length == map.Length)
+            for (int i = 0; i < map.Length; ++i)
+            {
+                int code;
+                if (int.TryParse(parts[i], out code) && code >= 0 && code <= 3)
+                    map[i] = code == 3 ? -1 : code;
+            }
+        return map;
+    }
+
+    // Generate one navigation action per press, never on release, drag-in or focus change.
+    private static int MouseNavigation(MouseButtons before, MouseButtons now, bool inVideo)
+    {
+        if (!inVideo || before != MouseButtons.None) return -1;
+        switch (now)
+        {
+            case MouseButtons.Middle: return mouseMap[1];
+            case MouseButtons.Right: return mouseMap[0];
+            case MouseButtons.XButton1: return mouseMap[2];
+            case MouseButtons.XButton2: return mouseMap[3];
+            default: return -1;
+        }
+    }
+
     private static void FlushNavigation()
     {
         int code;
@@ -243,8 +273,12 @@ partial class Bridge
                 || p.X >= r.Right - h / 2);
         }
 
+        private MouseButtons lastButtons = Control.MouseButtons;
+
         private void TickBar()
         {
+            var before = lastButtons;
+            lastButtons = Control.MouseButtons;
             if (child == null || child.HasExited || hostClosed)
             {
                 Application.ExitThread();
@@ -281,6 +315,14 @@ partial class Bridge
             bool over = Visible && Handle == hit;
             bool front = Belongs(GetForegroundWindow());
             bool inside = Belongs(hit);
+            // Exclude the title strip and the separate navigation overlay.
+            int shortcut = MouseNavigation(before, lastButtons, front && inside && !over
+                && rect.Contains(pt) && pt.Y >= rect.Top + h);
+            if (shortcut >= 0)
+            {
+                navigation.Enqueue(shortcut);
+                Log("mouse navigation " + shortcut);
+            }
 
             // Dual-point hit-test probes follow the official top title bar visibility
             // cleanly on both portrait and landscape windows (even when cursor covers one point).
