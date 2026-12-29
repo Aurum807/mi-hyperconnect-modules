@@ -1,0 +1,338 @@
+name: Build & Package Phone Extensions (Windows)
+
+on:
+  push:
+    tags:
+      - 'mi-camera-v*'
+      - 'mi-notify-v*'
+  pull_request:
+    branches: [ main ]
+    paths:
+      - 'modules/mi-camera/**'
+      - 'modules/mi-notify/**'
+      - 'modules/build-phone-extensions.ps1'
+      - 'modules/pack-phone-extensions.py'
+      - 'docs/PHONE_EXTENSIONS_PREVIEW.md'
+      - '.github/workflows/module-phone-extensions.yml'
+  workflow_dispatch:
+    inputs:
+      publish_camera:
+        description: 'Publish mi-camera Pre-release from this build'
+        type: boolean
+        required: false
+        default: false
+      camera_tag:
+        description: 'Tag for mi-camera release (e.g. mi-camera-v0.2.1)'
+        type: string
+        required: false
+        default: 'mi-camera-v0.2.1'
+      publish_notify:
+        description: 'Publish mi-notify Pre-release from this build'
+        type: boolean
+        required: false
+        default: false
+      notify_tag:
+        description: 'Tag for mi-notify release (e.g. mi-notify-v0.2.0)'
+        type: string
+        required: false
+        default: 'mi-notify-v0.2.0'
+
+permissions:
+  contents: read
+
+jobs:
+  build-phone-extensions:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup VS2022 MSVC x64 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64
+
+      - name: Setup Python 3
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+
+      - name: Verify toolchain
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $csc = "$env:windir\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          if (-not (Test-Path $csc)) { throw "Missing .NET Framework 4.8 csc.exe at $csc" }
+          Write-Host "csc.exe: $csc"
+          Write-Host "cl.exe: $((Get-Command cl.exe).Source)"
+          python --version
+          $dotnet = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\NET Framework Setup\NDP\v4\Full' -ErrorAction SilentlyContinue
+          Write-Host ".NET Framework Release: $($dotnet.Release)"
+
+      - name: Build and package phone extensions
+        shell: powershell
+        run: |
+          powershell -ExecutionPolicy Bypass -File modules/build-phone-extensions.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify archives, exclusions, manifests, and SHA-256 checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = [IO.Path]::GetFullPath('dist/phone-preview')
+
+          $expected = @{
+            'mi-camera-win64.zip' = @('CameraSetup.exe', 'RSCamera.exe', 'mi-camera.exe', 'module-manifest.json')
+            'mi-notify-win64.zip' = @('mi-notify.exe', 'module-manifest.json')
+          }
+          $forbiddenExts = @('.obj', '.lib', '.exp', '.pdb', '.ilk', '.ini', '.cfg', '.log', '.flag', '.ipc', '.session')
+          $forbiddenNames = @(
+            'RSMedia.dll', 'ffmpeg.exe', 'ffprobe.exe', 'ffplay.exe',
+            'MiScreenShare.exe', 'libmirror.dll', 'avcodec.dll', 'avutil.dll',
+            'DuiLib.dll', 'MiDropTransfer.dll', 'SDL2.dll'
+          )
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          foreach ($kv in $expected.GetEnumerator()) {
+            $zipName = $kv.Key
+            $zipPath = Join-Path $out $zipName
+            if (-not (Test-Path $zipPath)) { throw "Missing $zipPath" }
+            $entries = @()
+            $z = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+            try {
+              foreach ($e in $z.Entries) {
+                $entries += $e.FullName
+                $leaf = [IO.Path]::GetFileName($e.FullName)
+                $ext = [IO.Path]::GetExtension($leaf).ToLowerInvariant()
+                if ($forbiddenExts -contains $ext) { throw "Forbidden extension '$ext' ($($e.FullName)) in $zipName" }
+                if ($forbiddenNames -contains $leaf) { throw "Forbidden file '$leaf' in $zipName" }
+                if ($leaf -match '(?i)ffmpeg') { throw "Forbidden ffmpeg file '$leaf' in $zipName" }
+              }
+            } finally {
+              $z.Dispose()
+            }
+            $actualSorted = ($entries | Sort-Object) -join ','
+            $expectedSorted = ($kv.Value | Sort-Object) -join ','
+            if ($actualSorted -ne $expectedSorted) {
+              throw "Unexpected entries in ${zipName}: got [$actualSorted], expected [$expectedSorted]"
+            }
+            $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            $size = (Get-Item $zipPath).Length
+            $id = $zipName -replace '-win64\.zip$', ''
+            $sumsPath = Join-Path $out "$id-SHA256SUMS.txt"
+            $sumsLine = (Get-Content $sumsPath -Raw).Trim()
+            if ($sumsLine -ne "$hash  $zipName") {
+              throw "SHA256SUMS mismatch for ${zipName}: file has '$sumsLine', computed '$hash  $zipName'"
+            }
+            $manifestPath = Join-Path $out "$id/module-manifest.json"
+            $manifestHash = (Get-FileHash -Path $manifestPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            Write-Host "VERIFIED $zipName | size=$size | sha256=$hash | manifest_sha256=$manifestHash"
+          }
+
+          $metaPath = Join-Path $out 'metadata.json'
+          if (-not (Test-Path $metaPath)) { throw "Missing $metaPath" }
+          $metaRaw = Get-Content $metaPath -Raw -Encoding UTF8
+          Write-Host "=== metadata.json ==="
+          Write-Host $metaRaw
+          $meta = $metaRaw | ConvertFrom-Json
+          foreach ($entry in $meta) {
+            $zipName = $entry[2]
+            $metaHash = $entry[3]
+            $metaSize = $entry[4]
+            $metaManifestHash = $entry[5]
+            $zipPath = Join-Path $out $zipName
+            $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            $actualSize = (Get-Item $zipPath).Length
+            $id = $zipName -replace '-win64\.zip$', ''
+            $actualManifestHash = (Get-FileHash -Path (Join-Path $out "$id/module-manifest.json") -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($metaHash -ne $actualHash -or $metaSize -ne $actualSize -or $metaManifestHash -ne $actualManifestHash) {
+              throw "metadata.json mismatch for $zipName"
+            }
+          }
+          Write-Host "All archive checks and metadata.json consistency checks passed."
+
+      - name: Upload packaged phone extension artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: phone-extensions-win64
+          if-no-files-found: error
+          path: |
+            dist/phone-preview/mi-camera-win64.zip
+            dist/phone-preview/mi-camera-SHA256SUMS.txt
+            dist/phone-preview/mi-notify-win64.zip
+            dist/phone-preview/mi-notify-SHA256SUMS.txt
+            dist/phone-preview/metadata.json
+
+  release-mi-camera:
+    needs: [build-phone-extensions]
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/mi-camera-v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_camera == true)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Resolve tag and check for existing release
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.event_name == 'push' && github.ref_name || inputs.camera_tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          version="${TAG_NAME#mi-camera-v}"
+          echo "title=手机相机 v${version}（实验版）" >> "$GITHUB_OUTPUT"
+          code=$(curl -sS -o /dev/null -w "%{http_code}" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${REPO}/releases/tags/${TAG_NAME}")
+          if [ "$code" = "200" ]; then
+            echo "::error::Release '${TAG_NAME}' already exists. Refusing to overwrite."
+            exit 1
+          fi
+          if [ "$code" != "404" ]; then
+            echo "::error::Unexpected GitHub API status ${code} while checking release '${TAG_NAME}'."
+            exit 1
+          fi
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: phone-extensions-win64
+          path: release-assets
+
+      - name: Verify checksums before publishing
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          sha256sum -c mi-camera-SHA256SUMS.txt
+          ls -la mi-camera-win64.zip mi-camera-SHA256SUMS.txt metadata.json
+
+      - name: Write release notes
+        run: |
+          cat <<'EOF' > release-notes-camera.md
+          独立扩展模块：`mi-camera`（实验性预发布版本，Pre-release）。
+
+          > **重要提示**：手机预览通信协议仍处于实验阶段，**尚未完成真实手机通信测试**。
+
+          ### 功能说明
+          - Windows 11 x64 虚拟摄像头支持
+          - 自动检测并复用现有 FFmpeg
+          - 缺失时自动下载安装并校验 FFmpeg
+          - 自动注册虚拟摄像头媒体源（`CameraSetup.exe` 已内嵌自主开发的 `RSMedia.dll`）
+          - 首次注册需要管理员确认
+          - 支持一键修复
+          - 手机预览通信协议仍处于实验阶段
+
+          ### 压缩包内容（`mi-camera-win64.zip`）
+          - `mi-camera.exe`
+          - `RSCamera.exe`
+          - `CameraSetup.exe`
+          - `module-manifest.json`
+
+          ### 合规说明
+          - 不包含 FFmpeg 安装包或任何小米官方闭源二进制文件。
+          - 不包含调试文件、`.obj`、`.lib`、`.exp` 或个人配置。
+          - 校验值见附件 `mi-camera-SHA256SUMS.txt` 与构建元数据 `metadata.json`。
+          EOF
+
+      - name: Publish mi-camera Pre-release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ steps.meta.outputs.title }}
+          body_path: release-notes-camera.md
+          prerelease: true
+          draft: false
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/mi-camera-win64.zip
+            release-assets/mi-camera-SHA256SUMS.txt
+            release-assets/metadata.json
+
+  release-mi-notify:
+    needs: [build-phone-extensions]
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/mi-notify-v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_notify == true)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Resolve tag and check for existing release
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.event_name == 'push' && github.ref_name || inputs.notify_tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          version="${TAG_NAME#mi-notify-v}"
+          echo "title=手机通知 v${version}（实验版）" >> "$GITHUB_OUTPUT"
+          code=$(curl -sS -o /dev/null -w "%{http_code}" \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${REPO}/releases/tags/${TAG_NAME}")
+          if [ "$code" = "200" ]; then
+            echo "::error::Release '${TAG_NAME}' already exists. Refusing to overwrite."
+            exit 1
+          fi
+          if [ "$code" != "404" ]; then
+            echo "::error::Unexpected GitHub API status ${code} while checking release '${TAG_NAME}'."
+            exit 1
+          fi
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: phone-extensions-win64
+          path: release-assets
+
+      - name: Verify checksums before publishing
+        working-directory: release-assets
+        run: |
+          set -euo pipefail
+          sha256sum -c mi-notify-SHA256SUMS.txt
+          ls -la mi-notify-win64.zip mi-notify-SHA256SUMS.txt metadata.json
+
+      - name: Write release notes
+        run: |
+          cat <<'EOF' > release-notes-notify.md
+          独立扩展模块：`mi-notify`（实验性预发布版本，Pre-release）。
+
+          > **重要提示**：手机通信协议仍处于实验阶段，**尚未完成真实手机通信测试**。
+
+          ### 功能说明
+          - 独立手机通知同步扩展
+          - 尝试接收已认证手机的局域网通知
+          - 支持通知去重、更新和移除
+          - 不依赖妙享桌面
+          - 手机通信协议仍处于实验阶段
+
+          ### 压缩包内容（`mi-notify-win64.zip`）
+          - `mi-notify.exe`
+          - `module-manifest.json`
+
+          ### 合规说明
+          - 不包含任何小米官方闭源二进制文件。
+          - 不包含调试文件、`.obj`、`.lib`、`.exp` 或个人配置。
+          - 校验值见附件 `mi-notify-SHA256SUMS.txt` 与构建元数据 `metadata.json`。
+          EOF
+
+      - name: Publish mi-notify Pre-release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ steps.meta.outputs.title }}
+          body_path: release-notes-notify.md
+          prerelease: true
+          draft: false
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/mi-notify-win64.zip
+            release-assets/mi-notify-SHA256SUMS.txt
+            release-assets/metadata.json

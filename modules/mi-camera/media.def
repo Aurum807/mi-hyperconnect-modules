@@ -1,0 +1,4 @@
+LIBRARY RSMedia
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow PRIVATE
