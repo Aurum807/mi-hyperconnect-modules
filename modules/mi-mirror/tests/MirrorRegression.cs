@@ -15,6 +15,9 @@ partial class Bridge
 
     public static void Regression()
     {
+        Check(ParsePin('1', false), "enable pinned nav");
+        Check(!ParsePin('0', true), "disable pinned nav");
+        Check(ParsePin(-1, true) && !ParsePin('x', false), "invalid state keeps previous preference");
         logDir = AppDomain.CurrentDomain.BaseDirectory;
         string name = @"\\.\pipe\mi-mirror-test-" + Guid.NewGuid().ToString("N");
         int calls = 0;
@@ -65,6 +68,66 @@ partial class Bridge
         Check(!TestClose(TestCommand(41, 1, 0)), "other screen");
         Check(!TestClose(new byte[] { 12, 1, 0, 0, 0 }), "short frame");
         Console.WriteLine("PASS: pipe contention, retry, duplicate, resize, session and close checks");
+
+        Check(Math.Abs(EaseOutCubic(0.0)) < 1e-9, "ease out 0");
+        Check(Math.Abs(EaseOutCubic(1.0) - 1.0) < 1e-9, "ease out 1");
+        Check(EaseOutCubic(0.5) > 0.5, "ease out midpoint accelerates early");
+        Check(Math.Abs(EaseInCubic(0.0)) < 1e-9 && Math.Abs(EaseInCubic(1.0) - 1.0) < 1e-9, "ease in bounds");
+
+        var work = new System.Drawing.Rectangle(0, 0, 1920, 1030);
+        System.Drawing.Rectangle targetRect, curRect, startRect;
+        var portrait = new System.Drawing.Rectangle(100, 40, 450, 800);
+        ComputeNavBarLayout(portrait, work, 1.25, 1.0, out targetRect, out curRect);
+        Check(targetRect.Width < portrait.Width, "portrait floating bar narrower than owner");
+        Check(Math.Abs((targetRect.Left + targetRect.Right) - (portrait.Left + portrait.Right)) <= 1, "portrait centered");
+        Check(targetRect.Top > portrait.Bottom, "portrait floats outside below bottom");
+        Check(curRect == targetRect, "revealed rect matches target");
+        ComputeNavBarLayout(portrait, work, 1.25, 0.0, out targetRect, out startRect);
+        Check(startRect.Y < targetRect.Y, "hidden rect starts above resting y and slides down");
+        Check(InNavBridgeZone(new System.Drawing.Point(targetRect.Left + 10, portrait.Bottom + 3), portrait, targetRect, 1.25), "bridge covers gap");
+        Check(!InNavBridgeZone(new System.Drawing.Point(targetRect.Left - 50, portrait.Bottom + 3), portrait, targetRect, 1.25), "bridge rejects far left");
+        Check(!InNavBridgeZone(new System.Drawing.Point(targetRect.Left + 10, targetRect.Bottom + 20), portrait, targetRect, 1.25), "bridge rejects below bar");
+
+        var landscape = new System.Drawing.Rectangle(100, 100, 1000, 460);
+        ComputeNavBarLayout(landscape, work, 1.25, 1.0, out targetRect, out curRect);
+        Check(targetRect.Width <= (int)Math.Round(312.0 * 1.25) + 1, "landscape width clamped");
+        Check(Math.Abs((targetRect.Left + targetRect.Right) - (landscape.Left + landscape.Right)) <= 1, "landscape centered");
+        Check(targetRect.Top > landscape.Bottom, "landscape floats outside below");
+
+        var tightAboveTaskbar = new System.Drawing.Rectangle(100, 170, 450, 800);
+        ComputeNavBarLayout(tightAboveTaskbar, work, 1.25, 1.0, out targetRect, out curRect);
+        Check(targetRect.Top >= tightAboveTaskbar.Bottom && targetRect.Bottom <= work.Bottom, "tight window keeps bar outside below and above taskbar");
+
+        var narrow = new System.Drawing.Rectangle(200, 100, 180, 320);
+        ComputeNavBarLayout(narrow, work, 1.0, 1.0, out targetRect, out curRect);
+        Check(targetRect.Left >= narrow.Left && targetRect.Right <= narrow.Right, "narrow fits horizontally");
+
+        var pastTaskbar = new System.Drawing.Rectangle(100, 200, 450, 950);
+        ComputeNavBarLayout(pastTaskbar, work, 1.25, 1.0, out targetRect, out curRect);
+        Check(targetRect.Bottom <= work.Bottom, "clamped above taskbar");
+
+        Check(InNavEdgeZone(new System.Drawing.Point(300, 45), portrait, 1.25), "top edge");
+        Check(InNavEdgeZone(new System.Drawing.Point(300, 835), portrait, 1.25), "bottom edge");
+        Check(InNavEdgeZone(new System.Drawing.Point(105, 500), portrait, 1.25), "left edge");
+        Check(InNavEdgeZone(new System.Drawing.Point(545, 500), portrait, 1.25), "right edge");
+        Check(!InNavEdgeZone(new System.Drawing.Point(135, 500), portrait, 1.25), "inner left excluded");
+        Check(!InNavEdgeZone(new System.Drawing.Point(325, 500), portrait, 1.25), "center excluded");
+        Check(!InNavEdgeZone(new System.Drawing.Point(50, 500), portrait, 1.25), "outside excluded");
+
+        double dwell = 0.0, leave = 0.0;
+        Check(!UpdateNavVisibilityState(false, false, false, false, false, false, true, true, true, false, 100.0, ref dwell, ref leave), "quick brush 100ms stays hidden");
+        Check(!UpdateNavVisibilityState(false, false, false, false, false, false, true, true, true, false, 100.0, ref dwell, ref leave), "quick brush 200ms stays hidden");
+        Check(!UpdateNavVisibilityState(false, false, false, false, false, false, true, true, false, false, 16.0, ref dwell, ref leave) && dwell == 0.0, "leaving edge resets dwell");
+        Check(!UpdateNavVisibilityState(false, false, false, false, false, false, true, true, true, true, 500.0, ref dwell, ref leave) && dwell == 0.0, "button down at edge never triggers");
+        Check(!UpdateNavVisibilityState(false, false, false, false, false, false, true, true, true, false, 160.0, ref dwell, ref leave), "edge hover 160ms still waiting");
+        Check(UpdateNavVisibilityState(false, false, false, false, false, false, true, true, true, false, 160.0, ref dwell, ref leave), "edge hover 320ms opens");
+        dwell = 0.0; leave = 0.0;
+        Check(UpdateNavVisibilityState(false, false, false, false, false, true, true, true, false, false, 16.0, ref dwell, ref leave), "official titlebar opens immediately");
+        Check(UpdateNavVisibilityState(true, true, false, true, false, false, true, true, false, false, 20.0, ref dwell, ref leave), "bridge keeps open");
+        Check(UpdateNavVisibilityState(true, true, true, false, false, false, true, true, false, false, 20.0, ref dwell, ref leave), "hover bar keeps open");
+        Check(UpdateNavVisibilityState(true, true, false, false, false, false, true, true, false, false, 20.0, ref dwell, ref leave), "brief leave holds");
+        Check(!UpdateNavVisibilityState(true, true, false, false, false, false, true, true, false, false, 25.0, ref dwell, ref leave), "leaving past threshold closes");
+        Console.WriteLine("PASS: floating navbar layout, easing, 4-edge and dwell checks");
     }
 }
 
