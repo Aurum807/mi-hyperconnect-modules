@@ -68,9 +68,9 @@ jobs:
           & $csc /nologo /codepage:65001 /platform:x64 /main:MirrorRegression `
             /r:System.Web.Extensions.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll `
             "/out:$testExe" `
-            modules/mi-mirror/src/Bridge.cs `
-            modules/mi-mirror/src/Nav.cs `
-            modules/mi-mirror/tests/MirrorRegression.cs
+            modules\mi-mirror\src\Bridge.cs `
+            modules\mi-mirror\src\Nav.cs `
+            modules\mi-mirror\tests\MirrorRegression.cs
           if ($LASTEXITCODE -ne 0) { throw "MirrorRegression compile failed" }
           & $testExe
           if ($LASTEXITCODE -ne 0) { throw "MirrorRegression failed with exit code $LASTEXITCODE" }
